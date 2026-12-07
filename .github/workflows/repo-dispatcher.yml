@@ -14,7 +14,7 @@ on:
   #     - master
   schedule:
     - cron: '30 22 * * *'
-      timezone: "Asia/Shanghai"
+     # timezone: "Asia/Shanghai"
   watch:
     types: started
   workflow_dispatch:
