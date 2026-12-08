@@ -322,8 +322,8 @@ jobs:
         files: |
             openwrt/error*.log
             ${{ env.PACKAGES }}
-        name: ${{ env.NAME }} (${{ matrix.format }})
-        tag_name: ${{ env.date }}_${{matrix.target}}_${{ matrix.format }}
+        name: ${{ env.NAME }} 
+        tag_name: ${{ env.date }}_${{matrix.target}}
         body_path: release.txt
 
     - name: Deploy files to Ubuntuserver
