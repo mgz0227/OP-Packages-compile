@@ -107,13 +107,14 @@ jobs:
         for host in downloads.openwrt.org mirror-03.infra.openwrt.org; do
           base="https://$host/$sdk_path"
           echo "Fetching SDK from $base"
-          curl -fsSL --retry 1 --connect-timeout 15 --max-time 120 -o sha256sums "$base/sha256sums" || continue
+          wget -nv --timeout=60 --tries=8 -O sha256sums "$base/sha256sums" || continue
           read -r checksum filename < <(awk '$2 ~ /^\*?openwrt-sdk-[a-zA-Z0-9_.-]+-x86-64_[a-zA-Z0-9_.-]+\.Linux-x86_64\.tar\.zst$/ {
             sub(/^\*/, "", $2); print $1, $2; exit
           }' sha256sums) || continue
           rm -f sdk.tar.zst sdk.tar.zst.aria2
-          aria2c -x4 -s4 --max-tries=2 --retry-wait=5 --connect-timeout=15 --timeout=60 \
-            --summary-interval=60 -o sdk.tar.zst "$base/$filename" || continue
+          aria2c -x8 -s8 --enable-http-pipelining=true --piece-length=1M --min-split-size=1M \
+            --max-tries=16 --retry-wait=5 --connect-timeout=30 --timeout=90 \
+            --show-console-readout=false -o sdk.tar.zst "$base/$filename" || continue
           if printf '%s  sdk.tar.zst\n' "$checksum" | sha256sum -c -; then
             exit 0
           fi
