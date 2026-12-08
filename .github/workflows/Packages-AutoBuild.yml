@@ -30,11 +30,17 @@ jobs:
     if: github.event.repository.owner.id == github.event.sender.id || github.event.sender.id == '119362912'
     runs-on: ubuntu-latest
     
-    name: Build ${{matrix.target}}
+    name: Build ${{ matrix.target }} (${{ matrix.format }})
     strategy:
       fail-fast: false
       matrix:
         target: ["${{ github.event.client_payload.target }}"]
+        format: [apk, ipk]
+        include:
+          - format: apk
+            feed_version: '25.12'
+          - format: ipk
+            feed_version: '24.10'
         
     steps:
     - name: Checkout
@@ -95,24 +101,25 @@ jobs:
         echo "date2=$(date +'%m/%d %Y')" >> $GITHUB_ENV
         echo "date3=$(date +'%m.%d')" >> $GITHUB_ENV
 
-    - name: Clone source code
+    - name: Download and verify OpenWrt SDK
       run: |
-        set -v
-        REPO_BRANCH="25.12-SNAPSHOT"
-        #REPO_BRANCH="$(curl -gs -H 'Content-Type: application/json' \
-        #   -H "Authorization: Bearer ${{ secrets.TOKEN_MGZ0227 }}" \
-        #   -X POST -d '{ "query": "query {repository(owner: \"openwrt\", name: \"openwrt\") {refs(refPrefix: \"refs/tags/\", last: 4, orderBy: {field: TAG_COMMIT_DATE, direction: ASC}) {edges {node {name}}}}}"}' https://api.github.com/graphql | jq -r '.data.repository.refs.edges[].node.name' | grep v23 | tail -n 1 | sed -e 's/v//')" || true
-        echo "$REPO_BRANCH"
-        	SDK_PATH="releases/$REPO_BRANCH/targets/x86/64/openwrt-sdk-$REPO_BRANCH-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
-
-        PRIMARY_URL="https://downloads.openwrt.org/$SDK_PATH"
-        MIRROR_URL="https://mirror-03.infra.openwrt.org/$SDK_PATH"
-
-        wget -c -O sdk.tar.zst "$PRIMARY_URL" || {
-        	echo "Primary download failed, trying mirror..."
-        	wget -c -O sdk.tar.zst "$MIRROR_URL"
-        }
-
+        sdk_path=releases/25.12-SNAPSHOT/targets/x86/64
+        for host in downloads.openwrt.org mirror-03.infra.openwrt.org; do
+          base="https://$host/$sdk_path"
+          echo "Fetching SDK from $base"
+          curl -fsSL --retry 1 --connect-timeout 15 --max-time 120 -o sha256sums "$base/sha256sums" || continue
+          read -r checksum filename < <(awk '$2 ~ /^\*?openwrt-sdk-[a-zA-Z0-9_.-]+-x86-64_[a-zA-Z0-9_.-]+\.Linux-x86_64\.tar\.zst$/ {
+            sub(/^\*/, "", $2); print $1, $2; exit
+          }' sha256sums) || continue
+          rm -f sdk.tar.zst sdk.tar.zst.aria2
+          aria2c -x4 -s4 --max-tries=2 --retry-wait=5 --connect-timeout=15 --timeout=60 \
+            --summary-interval=60 -o sdk.tar.zst "$base/$filename" || continue
+          if printf '%s  sdk.tar.zst\n' "$checksum" | sha256sum -c -; then
+            exit 0
+          fi
+        done
+        echo "::error::Could not download a verified OpenWrt SDK from either mirror"
+        exit 1
 
     - name: Free up disk space
       env:
@@ -165,7 +172,7 @@ jobs:
         fi
         find "devices/common/patches" -type f -name '*.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' -p1 -E -f --no-backup-if-mismatch --ignore-whitespace -i '%'"
         if [ -n "$(ls -A "devices/${{matrix.target}}/patches" 2>/dev/null)" ]; then
-          find "devices/${{matrix.target}}/patches" -type f -name '*.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' -p1 -E -f --no-backup-if-mismatch--ignore-whitespace -i '%'"
+          find "devices/${{matrix.target}}/patches" -type f -name '*.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' -p1 -E -f --no-backup-if-mismatch --ignore-whitespace -i '%'"
         fi
         cp -Rf ./diy/* ./ || true
         sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' feeds/packages/lang/rust/Makefile
@@ -178,7 +185,15 @@ jobs:
           sleep 5
           status=$(curl -H "Authorization: token ${{ env.REPO_TOKEN }}" -s "https://api.github.com/repos/mgz0227/OP-Packages/actions/runs" | jq -r '.workflow_runs[0].status')
         done
+        if [[ "${{ matrix.format }}" == ipk ]]; then
+          sed -i 's/^CONFIG_USE_APK=y$/# CONFIG_USE_APK is not set/' .config
+        fi
         make defconfig
+        if [[ "${{ matrix.format }}" == apk ]]; then
+          grep -Fxq 'CONFIG_USE_APK=y' .config
+        else
+          grep -Fxq '# CONFIG_USE_APK is not set' .config
+        fi
 
     - name: SSH connection to Actions
       uses: kiddin9/debugger-action@master
@@ -192,6 +207,7 @@ jobs:
         mv -f miaogongzi.b/{wxbase,lib*,rapidjson,jpcre2,toml11,gn,quickjspp,qt*,libdouble*} package/feeds/miaogongzi/ || true
 
     - name: Write custom APK keys
+      if: matrix.format == 'apk'
       run: |
         cd openwrt
 
@@ -207,6 +223,7 @@ jobs:
         ls -l private-key.pem public-key.pem
 
     - name: Check key files in TOPDIR
+      if: matrix.format == 'apk'
       run: |
         cd openwrt
         pwd
@@ -304,8 +321,8 @@ jobs:
         files: |
             openwrt/error*.log
             ${{ env.PACKAGES }}
-        name: ${{ env.NAME }}
-        tag_name: ${{ env.date }}_${{matrix.target}}
+        name: ${{ env.NAME }} (${{ matrix.format }})
+        tag_name: ${{ env.date }}_${{matrix.target}}_${{ matrix.format }}
         body_path: release.txt
 
     - name: Deploy files to Ubuntuserver
@@ -320,7 +337,7 @@ jobs:
         REMOTE_HOST: ${{ secrets.HOST }}
         REMOTE_PORT: ${{ secrets.PORT }}
         REMOTE_USER: ${{ secrets.SERVER_USERNAME }}
-        TARGET: "/www/wwwroot/op.miaogongzi.cc/25.12/packages/${{matrix.target}}/miaogongzi/"
+        TARGET: "/www/wwwroot/op.miaogongzi.cc/${{ matrix.feed_version }}/packages/${{matrix.target}}/miaogongzi/"
         SCRIPT_AFTER: |
             bash opkg ${{matrix.target}} &
 
@@ -335,7 +352,7 @@ jobs:
         REMOTE_HOST: ${{ secrets.SERVER_HOST }}
         REMOTE_USER: ${{ secrets.SERVER_USERNAME }}
         REMOTE_PORT: ${{ secrets.SERVER_PORT }}
-        TARGET: "/www/wwwroot/op.miaogongzi.cc/25.12/packages/${{matrix.target}}/miaogongzi/"
+        TARGET: "/www/wwwroot/op.miaogongzi.cc/${{ matrix.feed_version }}/packages/${{matrix.target}}/miaogongzi/"
         SCRIPT_AFTER: |
             bash opkg ${{matrix.target}} &
 
@@ -344,10 +361,11 @@ jobs:
       continue-on-error: true
       if: env.UPLOAD_FIRMWARE_FOR_ARTIFACT == 'true'
       with:
-          name: ${{ env.date3 }} ${{matrix.target}}
+          name: ${{ env.date3 }} ${{matrix.target}} ${{ matrix.format }}
           path: openwrt/bin/packages/*/miaogongzi/
           
     - name: Delete workflow runs
+      if: matrix.format == 'apk'
       uses: mgz0227/delete-workflow-runs@main
       continue-on-error: true
       with:
@@ -358,7 +376,7 @@ jobs:
     - name: Remove old Releases
       uses: mgz0227/delete-older-releases@master
       continue-on-error: true
-      if: env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true' && !cancelled()
+      if: matrix.format == 'apk' && env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true' && !cancelled()
       with:
         keep_latest: 15
         delete_tags: true
